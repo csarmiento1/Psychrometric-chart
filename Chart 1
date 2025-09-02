@@ -1,0 +1,770 @@
+import React, { useMemo, useRef, useState } from "react";
+
+// Psychrometric Chart Web App (client‑side only)
+// — Free to host (GitHub Pages / Netlify / Vercel)
+// — SI/IP toggle, altitude (pressure) aware, interactive points
+// — Saturation curve, RH isopleths, enthalpy lines
+// — Export: PNG/SVG, CSV, print‑ready A3/A4; selectable wet‑bulb method (approx or solver)
+// — NOTE: For critical engineering, validate against ASHRAE Fundamentals.
+
+export default function PsychrometricChartApp() {
+  // ------------------------------ UI STATE ------------------------------
+  const [units, setUnits] = useState("IP"); // "SI" (°C, kPa) or "IP" (°F, inHg)
+  const [altitude, setAltitude] = useState(0); // ft (IP) or m (SI)
+  const [tMin, setTMin] = useState(-10); // °C
+  const [tMax, setTMax] = useState(50); // °C
+
+  const [tDry, setTDry] = useState(26.7); // °C
+  const [rh, setRH] = useState(50); // %
+  const [secondPointEnabled, setSecondPointEnabled] = useState(false);
+  const [tDry2, setTDry2] = useState(32); // °C
+  const [rh2, setRH2] = useState(40);
+
+  // Export, print & tests
+  const [fileBase, setFileBase] = useState("psychrometric-chart");
+  const [pngScale, setPngScale] = useState(2);
+  const [paperSize, setPaperSize] = useState("A4"); // "A4" | "A3"
+  const [orientation, setOrientation] = useState("landscape"); // "portrait" | "landscape"
+  const [wbMethod, setWbMethod] = useState("approx"); // "approx" | "solve" | "both"
+  const [testResults, setTestResults] = useState(null);
+
+  const svgRef = useRef(null);
+
+  // ------------------------------ CONSTANTS & HELPERS ------------------------------
+  const clamp = (v, a, b) => Math.min(Math.max(v, a), b);
+
+  // Convert elevation to pressure (kPa) using barometric formula (approx to 11km)
+  const pressureFromElevation_kPa = (h_m) => 101.325 * Math.pow(1 - 2.25577e-5 * h_m, 5.2559);
+
+  // Saturation vapor pressure over water – Buck (1981) in kPa; T in °C
+  const Psat_kPa = (T) => 0.61121 * Math.exp((18.678 - T / 234.5) * (T / (257.14 + T)));
+
+  // Humidity ratio w [kg/kg dry air]
+  const humidityRatio = (T, RH, PkPa) => {
+    const phi = clamp(RH / 100, 0, 1);
+    const Ps = Psat_kPa(T);
+    const Pv = phi * Ps;
+    return 0.62198 * Pv / (PkPa - Pv);
+  };
+
+  // Inverse: RH from T (°C), w, PkPa
+  const RH_from_T_w = (T, w, PkPa) => {
+    const Ps = Psat_kPa(T);
+    const Pv = (PkPa * w) / (0.62198 + w);
+    return clamp((Pv / Ps) * 100, 0, 100);
+  };
+
+  // Dew point (°C) from T (°C) and RH (%) – Magnus/Tetens form
+  const dewPointC = (T, RH) => {
+    const a = 17.62, b = 243.12; // over water
+    const gamma = Math.log(clamp(RH, 0.1, 100) / 100) + (a * T) / (b + T);
+    return (b * gamma) / (a - gamma);
+  };
+
+  // Wet-bulb (°C) approx from Stull (2011)
+  const wetBulbC_approx = (T, RH) => {
+    return (
+      T * Math.atan(0.151977 * Math.sqrt(RH + 8.313659)) +
+      Math.atan(T + RH) -
+      Math.atan(RH - 1.676331) +
+      0.00391838 * Math.pow(RH, 1.5) * Math.atan(0.023101 * RH) -
+      4.686035
+    );
+  };
+
+  // Enthalpy helpers
+  const enthalpy_kJkg = (T, w) => 1.006 * T + w * (2501 + 1.86 * T);
+  const w_from_h_T = (h, T) => (h - 1.006 * T) / (2501 + 1.86 * T);
+
+  // Wet-bulb by solver (adiabatic saturation enthalpy equality)
+  const wetBulbC_solve = (T, RH, PkPa) => {
+    const w_actual = humidityRatio(T, RH, PkPa);
+    const h_actual = enthalpy_kJkg(T, w_actual);
+    let lo = Math.min(-40, T - 60);
+    let hi = Math.max(T, 60);
+    for (let i = 0; i < 80; i++) {
+      const mid = 0.5 * (lo + hi);
+      const ws = humidityRatio(mid, 100, PkPa);
+      const hsat = enthalpy_kJkg(mid, ws);
+      if (hsat > h_actual) hi = mid; else lo = mid;
+    }
+    return 0.5 * (lo + hi);
+  };
+
+  // Specific volume (m^3/kg dry air)
+  const specificVolume_m3kg = (T, w, PkPa) => (0.287042 * (T + 273.15) * (1 + 1.607858 * w)) / PkPa;
+
+  // Unit conversions
+  const C_to_F = (c) => (c * 9) / 5 + 32;
+  const F_to_C = (f) => ((f - 32) * 5) / 9;
+  const kPa_to_inHg = (kPa) => kPa * 0.2952998751;
+  const ft_to_m = (ft) => ft / 3.280839895;
+  const grainsPerLb_from_w = (w) => w * 7000; // w is dimensionless (kg/kg == lb/lb)
+  const kJkg_to_BtuPerLb = (h) => h * 0.429922614;
+  const m3kg_to_ft3lb = (v) => v * 16.01846337;
+
+  // Pressure from altitude
+  const pressure_kPa = useMemo(() => {
+    const h_m = units === "IP" ? ft_to_m(altitude) : altitude;
+    return pressureFromElevation_kPa(h_m);
+  }, [altitude, units]);
+
+  // UI mapping for temperature
+  const uiT = (c) => (units === "IP" ? C_to_F(c) : c);
+  const fromUI_T = (tUI) => (units === "IP" ? F_to_C(tUI) : tUI);
+
+  // Compute y-axis extent based on saturation at tMax for current pressure
+  const yMax = useMemo(() => {
+    const wSatAtMax = humidityRatio(tMax, 100, pressure_kPa);
+    return Math.min(wSatAtMax * 1.05, 0.1);
+  }, [tMax, pressure_kPa]);
+
+  // ------------------------------ CHART GEOMETRY ------------------------------
+  const W = 980, H = 640;
+  const margin = { top: 40, right: 120, bottom: 60, left: 80 };
+  const innerW = W - margin.left - margin.right;
+  const innerH = H - margin.top - margin.bottom;
+
+  const xScale = (T) => ((T - tMin) / (tMax - tMin)) * innerW + margin.left;
+  const yScale = (w) => H - margin.bottom - (w / yMax) * innerH;
+  const invX = (x) => ((x - margin.left) / innerW) * (tMax - tMin) + tMin;
+  const invY = (y) => ((H - margin.bottom - y) / innerH) * yMax;
+
+  // Build curves
+  const temps = useMemo(() => {
+    const arr = [];
+    const steps = 500;
+    for (let i = 0; i <= steps; i++) arr.push(tMin + (i * (tMax - tMin)) / steps);
+    return arr;
+  }, [tMin, tMax]);
+
+  const satCurve = useMemo(() => temps.map((T) => ({ T, w: humidityRatio(T, 100, pressure_kPa) })), [temps, pressure_kPa]);
+
+  const rhCurves = useMemo(() => {
+    const rList = [10, 20, 30, 40, 50, 60, 70, 80, 90];
+    return rList.map((R) => ({ R, pts: temps.map((T) => ({ T, w: humidityRatio(T, R, pressure_kPa) })) }));
+  }, [temps, pressure_kPa]);
+
+  const enthalpyLines = useMemo(() => {
+    const lines = [];
+    const hVals = [];
+    for (let h = 10; h <= 200; h += 10) hVals.push(h);
+    for (const h of hVals) {
+      const pts = [];
+      for (const T of temps) {
+        const w = w_from_h_T(h, T);
+        if (w >= 0 && w <= yMax * 1.2) {
+          const wSat = humidityRatio(T, 100, pressure_kPa);
+          if (w <= wSat + 1e-4) pts.push({ T, w });
+        }
+      }
+      if (pts.length > 1) lines.push({ h, pts });
+    }
+    return lines;
+  }, [temps, pressure_kPa, yMax]);
+
+  // Selected points & properties
+  const T1 = tDry;
+  const RH1 = rh;
+  const w1 = humidityRatio(T1, RH1, pressure_kPa);
+  const h1 = enthalpy_kJkg(T1, w1);
+  const v1 = specificVolume_m3kg(T1, w1, pressure_kPa);
+  const dp1 = dewPointC(T1, RH1);
+  const wb1_approx = wetBulbC_approx(T1, RH1);
+  const wb1_solve = wetBulbC_solve(T1, RH1, pressure_kPa);
+
+  const hasSecond = secondPointEnabled;
+  const T2 = tDry2;
+  const RH2 = rh2;
+  const w2 = humidityRatio(T2, RH2, pressure_kPa);
+  const h2 = enthalpy_kJkg(T2, w2);
+
+  const SHR = useMemo(() => {
+    if (!hasSecond) return null;
+    const total = h2 - h1; // kJ/kg
+    const sensible = 1.006 * (T2 - T1);
+    if (Math.abs(total) < 1e-6) return null;
+    return clamp(sensible / total, -2, 2);
+  }, [hasSecond, T1, T2, h1, h2]);
+
+  // Click to set State 1
+  const onSVGClick = (e) => {
+    const rect = svgRef.current.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+    const T = invX(x);
+    const w = invY(y);
+    const RHnew = RH_from_T_w(T, w, pressure_kPa);
+    setTDry(T);
+    setRH(RHnew);
+  };
+
+  // ------------------------------ EXPORT HELPERS ------------------------------
+  const ensureSVGxmlns = (svgString) => {
+    if (svgString.includes("xmlns=\"http://www.w3.org/2000/svg\"")) return svgString;
+    const idx = svgString.indexOf("<svg");
+    if (idx === -1) return svgString;
+    const end = svgString.indexOf(">", idx);
+    if (end === -1) return svgString;
+    return svgString.slice(0, end) + ' xmlns="http://www.w3.org/2000/svg"' + svgString.slice(end);
+  };
+
+  const serializeSVG = () => {
+    const svg = svgRef.current;
+    const clone = svg.cloneNode(true);
+    // Add white background rect as first child for clean export
+    const bg = document.createElementNS("http://www.w3.org/2000/svg", "rect");
+    bg.setAttribute("x", "0");
+    bg.setAttribute("y", "0");
+    bg.setAttribute("width", String(W));
+    bg.setAttribute("height", String(H));
+    bg.setAttribute("fill", "white");
+    clone.insertBefore(bg, clone.firstChild);
+    const serializer = new XMLSerializer();
+    const raw = serializer.serializeToString(clone);
+    return ensureSVGxmlns(raw);
+  };
+
+  const downloadBlob = (blob, filename) => {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const exportSVG = () => {
+    const svgStr = serializeSVG();
+    const blob = new Blob([svgStr], { type: "image/svg+xml;charset=utf-8" });
+    downloadBlob(blob, `${fileBase}.svg`);
+  };
+
+  const exportPNG = async () => {
+    const svgStr = serializeSVG();
+    const img = new Image();
+    const svg64 = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svgStr)}`;
+    const scale = clamp(Number(pngScale) || 2, 0.5, 10);
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.floor(W * scale);
+    canvas.height = Math.floor(H * scale);
+    const ctx = canvas.getContext("2d");
+    await new Promise((resolve, reject) => {
+      img.onload = () => {
+        ctx.fillStyle = "#ffffff";
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        canvas.toBlob((blob) => {
+          if (!blob) return reject(new Error("PNG blob failed"));
+          downloadBlob(blob, `${fileBase}.png`);
+          resolve();
+        }, "image/png");
+      };
+      img.onerror = reject;
+      img.src = svg64;
+    });
+  };
+
+  const exportCSV = () => {
+    const rows = [];
+    const header = [
+      "State",
+      "T",
+      "T_units",
+      "RH_%",
+      "w",
+      "w_units",
+      "h",
+      "h_units",
+      "v",
+      "v_units",
+      "DewPoint",
+      "WB_approx",
+      "WB_solve",
+      "Pressure",
+      "Pressure_units",
+    ];
+    const row1 = [
+      "1",
+      units === "IP" ? C_to_F(T1).toFixed(2) : T1.toFixed(2),
+      units === "IP" ? "°F" : "°C",
+      RH1.toFixed(2),
+      units === "IP" ? grainsPerLb_from_w(w1).toFixed(1) : w1.toFixed(5),
+      units === "IP" ? "gr/lb" : "kg/kg",
+      units === "IP" ? kJkg_to_BtuPerLb(h1).toFixed(3) : h1.toFixed(3),
+      units === "IP" ? "Btu/lb" : "kJ/kg",
+      units === "IP" ? m3kg_to_ft3lb(v1).toFixed(4) : v1.toFixed(6),
+      units === "IP" ? "ft^3/lb" : "m^3/kg",
+      units === "IP" ? C_to_F(dp1).toFixed(2) : dp1.toFixed(2),
+      units === "IP" ? C_to_F(wb1_approx).toFixed(2) : wb1_approx.toFixed(2),
+      units === "IP" ? C_to_F(wb1_solve).toFixed(2) : wb1_solve.toFixed(2),
+      units === "IP" ? kPa_to_inHg(pressure_kPa).toFixed(3) : pressure_kPa.toFixed(3),
+      units === "IP" ? "inHg" : "kPa",
+    ];
+    rows.push(header.join(","));
+    rows.push(row1.join(","));
+    if (hasSecond) {
+      const v2 = specificVolume_m3kg(T2, w2, pressure_kPa);
+      const row2 = [
+        "2",
+        units === "IP" ? C_to_F(T2).toFixed(2) : T2.toFixed(2),
+        units === "IP" ? "°F" : "°C",
+        RH2.toFixed(2),
+        units === "IP" ? grainsPerLb_from_w(w2).toFixed(1) : w2.toFixed(5),
+        units === "IP" ? "gr/lb" : "kg/kg",
+        units === "IP" ? kJkg_to_BtuPerLb(h2).toFixed(3) : h2.toFixed(3),
+        units === "IP" ? "Btu/lb" : "kJ/kg",
+        units === "IP" ? m3kg_to_ft3lb(v2).toFixed(4) : v2.toFixed(6),
+        units === "IP" ? "ft^3/lb" : "m^3/kg",
+        units === "IP" ? C_to_F(dewPointC(T2, RH2)).toFixed(2) : dewPointC(T2, RH2).toFixed(2),
+        units === "IP" ? C_to_F(wetBulbC_approx(T2, RH2)).toFixed(2) : wetBulbC_approx(T2, RH2).toFixed(2),
+        units === "IP" ? C_to_F(wetBulbC_solve(T2, RH2, pressure_kPa)).toFixed(2) : wetBulbC_solve(T2, RH2, pressure_kPa).toFixed(2),
+        units === "IP" ? kPa_to_inHg(pressure_kPa).toFixed(3) : pressure_kPa.toFixed(3),
+        units === "IP" ? "inHg" : "kPa",
+      ];
+      rows.push(row2.join(","));
+    }
+    // FIX: ensure newline string is properly terminated
+    const blob = new Blob([rows.join("\n")], { type: "text/csv;charset=utf-8" });
+    downloadBlob(blob, `${fileBase}.csv`);
+  };
+
+  const openPrintView = () => {
+    const svgStr = serializeSVG();
+    const w = window.open("", "_blank");
+    const size = paperSize === "A3" ? "A3" : "A4";
+    const orient = orientation === "portrait" ? "portrait" : "landscape";
+    const html = `<!doctype html><html><head><meta charset="utf-8" />
+      <title>Print Psychrometric Chart</title>
+      <style>
+        @page { size: ${size} ${orient}; margin: 12mm; }
+        html, body { height: 100%; }
+        body { margin: 0; -webkit-print-color-adjust: exact; print-color-adjust: exact; font-family: ui-sans-serif, system-ui, sans-serif; }
+        .wrap { display: grid; place-items: center; height: 100%; }
+        .meta { position: fixed; top: 8mm; left: 12mm; font-size: 11px; color: #334155; }
+        svg { width: 100%; height: auto; max-width: 270mm; }
+      </style>
+    </head><body>
+      <div class="meta">Psychrometric Chart • Pressure: ${units === "IP" ? kPa_to_inHg(pressure_kPa).toFixed(2) + ' inHg' : pressure_kPa.toFixed(2) + ' kPa'} • Units: ${units}</div>
+      <div class="wrap">${svgStr}</div>
+      <script>window.onload = () => setTimeout(() => window.print(), 200);</script>
+    </body></html>`;
+    w.document.open();
+    w.document.write(html);
+    w.document.close();
+  };
+
+  // Utility to format numbers
+  const fmt = (v, n = 2) => (isFinite(v) ? Number(v).toFixed(n) : "—");
+
+  // ------------------------------ QUICK SELF‑TESTS ------------------------------
+  const runSelfTests = () => {
+    const near = (a, b, tol) => Math.abs(a - b) <= tol;
+    const results = [];
+    try {
+      const p0 = Psat_kPa(0);
+      results.push({ name: "Psat(0°C)", pass: near(p0, 0.611, 0.03), details: `got ${p0.toFixed(3)} kPa` });
+    } catch (e) { results.push({ name: "Psat(0°C)", pass: false, details: String(e) }); }
+
+    try {
+      const w = humidityRatio(30, 50, 101.325);
+      results.push({ name: "w@30°C,50%,101.325kPa", pass: near(w, 0.0133, 0.002), details: `got ${w.toFixed(5)}` });
+    } catch (e) { results.push({ name: "w compute", pass: false, details: String(e) }); }
+
+    try {
+      const dp = dewPointC(30, 50);
+      results.push({ name: "DewPoint(30°C,50%)", pass: near(dp, 18.44, 1.0), details: `got ${dp.toFixed(2)} °C` });
+    } catch (e) { results.push({ name: "DewPoint", pass: false, details: String(e) }); }
+
+    try {
+      const wbA = wetBulbC_approx(30, 50);
+      const wbS = wetBulbC_solve(30, 50, 101.325);
+      results.push({ name: "WB approx vs solver", pass: Math.abs(wbA - wbS) < 5, details: `approx ${wbA.toFixed(2)}°C, solve ${wbS.toFixed(2)}°C` });
+    } catch (e) { results.push({ name: "WetBulb", pass: false, details: String(e) }); }
+
+    try {
+      const svg = ensureSVGxmlns('<svg viewBox="0 0 1 1"></svg>');
+      results.push({ name: "SVG xmlns added", pass: svg.includes('xmlns="http://www.w3.org/2000/svg"'), details: svg });
+    } catch (e) { results.push({ name: "SVG xmlns", pass: false, details: String(e) }); }
+
+    setTestResults(results);
+  };
+
+  // ------------------------------ RENDER ------------------------------
+  return (
+    <div className="w-full min-h-screen bg-slate-50 text-slate-900">
+      <div className="max-w-7xl mx-auto p-4 md:p-6 lg:p-8">
+        <header className="flex flex-col md:flex-row md:items-end md:justify-between gap-4 mb-6">
+          <div>
+            <h1 className="text-2xl md:text-3xl font-semibold tracking-tight">Psychrometric Chart</h1>
+            <p className="text-sm text-slate-600">Interactive • SI/IP • altitude aware • export: PNG/SVG/CSV • print A3/A4</p>
+          </div>
+          <div className="flex flex-wrap items-center gap-3">
+            <label className="inline-flex items-center gap-2 bg-white rounded-2xl shadow px-3 py-2">
+              <span className="text-xs font-medium text-slate-500">Units</span>
+              <select className="bg-transparent outline-none text-sm" value={units} onChange={(e) => setUnits(e.target.value)}>
+                <option value="SI">SI (°C, kPa)</option>
+                <option value="IP">IP (°F, inHg)</option>
+              </select>
+            </label>
+            <label className="inline-flex items-center gap-2 bg-white rounded-2xl shadow px-3 py-2">
+              <span className="text-xs font-medium text-slate-500">Altitude</span>
+              <input
+                type="number"
+                className="w-28 bg-transparent outline-none text-sm"
+                value={altitude}
+                onChange={(e) => setAltitude(parseFloat(e.target.value || 0))}
+                step={units === "IP" ? 50 : 10}
+              />
+              <span className="text-xs text-slate-500">{units === "IP" ? "ft" : "m"}</span>
+            </label>
+            <div className="bg-white rounded-2xl shadow px-3 py-2 text-xs text-slate-600">
+              <span className="font-medium mr-2">Pressure:</span>
+              {units === "IP" ? `${fmt(kPa_to_inHg(pressure_kPa), 2)} inHg` : `${fmt(pressure_kPa, 2)} kPa`}
+            </div>
+          </div>
+        </header>
+
+        <section className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+          {/* Chart Column */}
+          <div className="lg:col-span-2 bg-white rounded-2xl shadow p-3">
+            <div className="flex flex-wrap items-center gap-4 px-2 pt-2">
+              <label className="flex items-center gap-2 text-sm">
+                <span className="text-slate-600">Temp range:</span>
+                <input
+                  type="number"
+                  className="w-16 bg-slate-50 rounded px-2 py-1"
+                  value={units === "IP" ? uiT(tMin).toFixed(0) : tMin}
+                  onChange={(e) => setTMin(fromUI_T(parseFloat(e.target.value || 0)))}
+                />
+                <span>to</span>
+                <input
+                  type="number"
+                  className="w-16 bg-slate-50 rounded px-2 py-1"
+                  value={units === "IP" ? uiT(tMax).toFixed(0) : tMax}
+                  onChange={(e) => setTMax(fromUI_T(parseFloat(e.target.value || 0)))}
+                />
+                <span>{units === "IP" ? "°F" : "°C"}</span>
+              </label>
+              <label className="flex items-center gap-2 text-sm">
+                <span className="text-slate-600">WB method</span>
+                <select className="bg-slate-50 rounded px-2 py-1" value={wbMethod} onChange={(e) => setWbMethod(e.target.value)}>
+                  <option value="approx">Approx (Stull)</option>
+                  <option value="solve">Solver (enthalpy)</option>
+                  <option value="both">Show both</option>
+                </select>
+              </label>
+              <div className="flex items-center gap-2 text-sm">
+                <span className="text-slate-600">PNG scale</span>
+                <input
+                  type="number"
+                  min={0.5}
+                  max={10}
+                  step={0.5}
+                  className="w-20 bg-slate-50 rounded px-2 py-1"
+                  value={pngScale}
+                  onChange={(e) => setPngScale(e.target.value)}
+                />
+                <span className="text-slate-600">×</span>
+              </div>
+            </div>
+
+            <svg
+              ref={svgRef}
+              width={W}
+              height={H}
+              className="mt-2 rounded-xl bg-white cursor-crosshair ring-1 ring-slate-200"
+              onClick={onSVGClick}
+            >
+              {/* Axes */}
+              <line x1={margin.left} x2={W - margin.right} y1={H - margin.bottom} y2={H - margin.bottom} stroke="#0f172a" strokeWidth="1" />
+              <line x1={margin.left} x2={margin.left} y1={margin.top} y2={H - margin.bottom} stroke="#0f172a" strokeWidth="1" />
+
+              {/* X ticks */}
+              {Array.from({ length: 13 }, (_, i) => tMin + (i * (tMax - tMin)) / 12).map((T, i) => (
+                <g key={`xt${i}`} transform={`translate(${xScale(T)}, ${H - margin.bottom})`}>
+                  <line y2="6" stroke="#0f172a" />
+                  <text y="20" textAnchor="middle" fontSize="10" fill="#334155">
+                    {units === "IP" ? Math.round(C_to_F(T)) : Math.round(T)}
+                  </text>
+                </g>
+              ))}
+              <text x={W / 2} y={H - 16} textAnchor="middle" fontSize="12" fill="#0f172a" className="font-medium">
+                Dry‑bulb Temperature ({units === "IP" ? "°F" : "°C"})
+              </text>
+
+              {/* Y ticks */}
+              {Array.from({ length: 10 }, (_, i) => (i * yMax) / 9).map((w, i) => (
+                <g key={`yt${i}`} transform={`translate(${margin.left}, ${yScale(w)})`}>
+                  <line x2="-6" stroke="#0f172a" />
+                  <text x="-10" y="4" textAnchor="end" fontSize="10" fill="#334155">
+                    {units === "IP" ? Math.round(grainsPerLb_from_w(w)) : w.toFixed(3)}
+                  </text>
+                </g>
+              ))}
+              <text x={20} y={margin.top - 10} transform={`rotate(-90 20 ${margin.top - 10})`} fontSize="12" fill="#0f172a" className="font-medium">
+                Humidity Ratio ({units === "IP" ? "gr/lb" : "kg/kg (dry air)"})
+              </text>
+
+              {/* Gridlines */}
+              {Array.from({ length: 12 }, (_, i) => tMin + (i * (tMax - tMin)) / 12).map((T, i) => (
+                <line key={`xg${i}`} x1={xScale(T)} x2={xScale(T)} y1={margin.top} y2={H - margin.bottom} stroke="#94a3b8" strokeOpacity={0.2} />
+              ))}
+              {Array.from({ length: 10 }, (_, i) => (i * yMax) / 9).map((w, i) => (
+                <line key={`yg${i}`} x1={margin.left} x2={W - margin.right} y1={yScale(w)} y2={yScale(w)} stroke="#94a3b8" strokeOpacity={0.2} />
+              ))}
+
+              {/* RH curves */}
+              {rhCurves.map(({ R, pts }) => (
+                <path
+                  key={`rh${R}`}
+                  d={`M ${pts.map((p) => `${xScale(p.T)},${yScale(p.w)}`).join(" L ")}`}
+                  fill="none"
+                  stroke="#0284c7"
+                  strokeWidth={R % 20 === 0 ? 1.2 : 0.8}
+                  strokeOpacity={0.5}
+                />
+              ))}
+              {rhCurves.map(({ R, pts }) => {
+                if (R % 20 !== 0) return null;
+                const idx = Math.min(pts.length - 1, Math.floor(pts.length * 0.72));
+                const p = pts[idx];
+                return (
+                  <text key={`rhl${R}`} x={xScale(p.T)} y={yScale(p.w) - 4} fontSize="10" fill="#0369a1">
+                    {R}% RH
+                  </text>
+                );
+              })}
+
+              {/* Enthalpy lines */}
+              {enthalpyLines.map((L, i) => (
+                <path
+                  key={`h${i}`}
+                  d={`M ${L.pts.map((p) => `${xScale(p.T)},${yScale(p.w)}`).join(" L ")}`}
+                  fill="none"
+                  stroke="#ef4444"
+                  strokeOpacity={0.25}
+                  strokeWidth={0.8}
+                />
+              ))}
+              {enthalpyLines.filter((_, i) => i % 2 === 0).map((L, i) => {
+                const p = L.pts[Math.floor(L.pts.length * 0.1)];
+                if (!p) return null;
+                return (
+                  <text key={`hlab${i}`} x={xScale(p.T) + 4} y={yScale(p.w) - 2} fontSize="9" fill="#b91c1c">
+                    {units === "IP" ? `h=${fmt(kJkg_to_BtuPerLb(L.h), 0)} Btu/lb` : `h=${L.h} kJ/kg`}
+                  </text>
+                );
+              })}
+
+              {/* Saturation curve */}
+              <path d={`M ${satCurve.map((p) => `${xScale(p.T)},${yScale(p.w)}`).join(" L ")}`} fill="none" stroke="#0ea5e9" strokeWidth="2" />
+              <text
+                x={xScale(satCurve[Math.floor(satCurve.length * 0.6)].T)}
+                y={yScale(satCurve[Math.floor(satCurve.length * 0.6)].w) - 8}
+                fontSize="11"
+                fill="#0ea5e9"
+              >
+                Saturation (100% RH)
+              </text>
+
+              {/* Selected points */}
+              {(() => {
+                const x1 = xScale(T1);
+                const y1 = yScale(w1);
+                return (
+                  <g>
+                    <circle cx={x1} cy={y1} r={5} fill="#22c55e" />
+                    <text x={x1 + 8} y={y1 - 8} fontSize="11" fill="#166534">
+                      State 1
+                    </text>
+                  </g>
+                );
+              })()}
+
+              {hasSecond && (() => {
+                const x2 = xScale(T2);
+                const y2 = yScale(w2);
+                return (
+                  <g>
+                    <circle cx={x2} cy={y2} r={5} fill="#f59e0b" />
+                    <text x={x2 + 8} y={y2 - 8} fontSize="11" fill="#92400e">
+                      State 2
+                    </text>
+                    <line x1={xScale(T1)} y1={yScale(w1)} x2={x2} y2={y2} stroke="#10b981" strokeDasharray="4 3" strokeWidth={2} />
+                  </g>
+                );
+              })()}
+            </svg>
+            <p className="mt-2 text-xs text-slate-500 px-1">
+              Tip: Click the chart to set <span className="font-medium">State 1</span>. Toggle a second point to draw a process line and estimate SHR.
+            </p>
+          </div>
+
+          {/* Controls & Readout */}
+          <div className="bg-white rounded-2xl shadow p-4 space-y-5">
+            <h2 className="text-lg font-semibold">Inputs</h2>
+            <div className="grid grid-cols-2 gap-3">
+              <label className="text-sm">
+                <div className="text-slate-600">Dry‑bulb</div>
+                <input
+                  type="number"
+                  className="w-full mt-1 bg-slate-50 rounded px-2 py-1"
+                  value={units === "IP" ? uiT(T1).toFixed(1) : T1}
+                  onChange={(e) => setTDry(fromUI_T(parseFloat(e.target.value || 0)))}
+                />
+                <div className="text-xs text-slate-500">{units === "IP" ? "°F" : "°C"}</div>
+              </label>
+              <label className="text-sm">
+                <div className="text-slate-600">Relative Humidity</div>
+                <input
+                  type="number"
+                  className="w-full mt-1 bg-slate-50 rounded px-2 py-1"
+                  value={RH1}
+                  onChange={(e) => setRH(clamp(parseFloat(e.target.value || 0), 0, 100))}
+                />
+                <div className="text-xs text-slate-500">%</div>
+              </label>
+            </div>
+
+            <div className="flex items-center justify-between">
+              <label className="flex items-center gap-2 text-sm">
+                <input type="checkbox" checked={secondPointEnabled} onChange={(e) => setSecondPointEnabled(e.target.checked)} />
+                <span>Enable second state</span>
+              </label>
+            </div>
+
+            {hasSecond && (
+              <div className="grid grid-cols-2 gap-3">
+                <label className="text-sm">
+                  <div className="text-slate-600">Dry‑bulb (2)</div>
+                  <input
+                    type="number"
+                    className="w-full mt-1 bg-slate-50 rounded px-2 py-1"
+                    value={units === "IP" ? uiT(T2).toFixed(1) : T2}
+                    onChange={(e) => setTDry2(fromUI_T(parseFloat(e.target.value || 0)))}
+                  />
+                  <div className="text-xs text-slate-500">{units === "IP" ? "°F" : "°C"}</div>
+                </label>
+                <label className="text-sm">
+                  <div className="text-slate-600">Relative Humidity (2)</div>
+                  <input
+                    type="number"
+                    className="w-full mt-1 bg-slate-50 rounded px-2 py-1"
+                    value={RH2}
+                    onChange={(e) => setRH2(clamp(parseFloat(e.target.value || 0), 0, 100))}
+                  />
+                  <div className="text-xs text-slate-500">%</div>
+                </label>
+              </div>
+            )}
+
+            <h2 className="text-lg font-semibold pt-2">Properties</h2>
+            <div className="rounded-xl border border-slate-200 overflow-hidden">
+              <table className="w-full text-sm">
+                <tbody>
+                  <tr className="odd:bg-slate-50">
+                    <td className="px-3 py-2 text-slate-600">Humidity Ratio (w)</td>
+                    <td className="px-3 py-2">{units === "IP" ? `${fmt(grainsPerLb_from_w(w1), 0)} gr/lb` : `${fmt(w1, 5)} kg/kg`}</td>
+                  </tr>
+                  <tr className="odd:bg-slate-50">
+                    <td className="px-3 py-2 text-slate-600">Dew Point</td>
+                    <td className="px-3 py-2">{units === "IP" ? `${fmt(C_to_F(dp1), 1)} °F` : `${fmt(dp1, 1)} °C`}</td>
+                  </tr>
+                  <tr className="odd:bg-slate-50">
+                    <td className="px-3 py-2 text-slate-600">Wet‑bulb</td>
+                    <td className="px-3 py-2">
+                      {wbMethod !== "solve" && (units === "IP" ? `${fmt(C_to_F(wb1_approx), 1)} °F (approx)` : `${fmt(wb1_approx, 1)} °C (approx)`)}
+                      {wbMethod === "both" && <span className="mx-1 text-slate-400">|</span>}
+                      {wbMethod !== "approx" && (units === "IP" ? `${fmt(C_to_F(wb1_solve), 1)} °F (solve)` : `${fmt(wb1_solve, 1)} °C (solve)`)}
+                    </td>
+                  </tr>
+                  <tr className="odd:bg-slate-50">
+                    <td className="px-3 py-2 text-slate-600">Enthalpy</td>
+                    <td className="px-3 py-2">{units === "IP" ? `${fmt(kJkg_to_BtuPerLb(h1), 2)} Btu/lb` : `${fmt(h1, 2)} kJ/kg`}</td>
+                  </tr>
+                  <tr className="odd:bg-slate-50">
+                    <td className="px-3 py-2 text-slate-600">Specific Volume</td>
+                    <td className="px-3 py-2">{units === "IP" ? `${fmt(m3kg_to_ft3lb(v1), 3)} ft³/lb` : `${fmt(v1, 3)} m³/kg`}</td>
+                  </tr>
+                  <tr className="odd:bg-slate-50">
+                    <td className="px-3 py-2 text-slate-600">Pressure (from altitude)</td>
+                    <td className="px-3 py-2">{units === "IP" ? `${fmt(kPa_to_inHg(pressure_kPa), 2)} inHg` : `${fmt(pressure_kPa, 2)} kPa`}</td>
+                  </tr>
+                  {hasSecond && (
+                    <tr className="odd:bg-slate-50">
+                      <td className="px-3 py-2 text-slate-600">SHR (1→2, est.)</td>
+                      <td className="px-3 py-2">{SHR !== null ? fmt(SHR, 2) : "—"}</td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+
+            <h2 className="text-lg font-semibold pt-2">Export, Print & Tests</h2>
+            <div className="grid grid-cols-1 gap-3">
+              <div className="flex items-center gap-2 text-sm">
+                <span className="text-slate-600">Filename</span>
+                <input className="flex-1 bg-slate-50 rounded px-2 py-1" value={fileBase} onChange={(e) => setFileBase(e.target.value || "psychrometric-chart")} />
+                <button onClick={exportSVG} className="px-3 py-1.5 rounded-xl bg-slate-900 text-white text-xs">Export SVG</button>
+                <button onClick={exportPNG} className="px-3 py-1.5 rounded-xl bg-indigo-600 text-white text-xs">Export PNG</button>
+              </div>
+              <div className="flex items-center gap-2 text-sm">
+                <button onClick={exportCSV} className="px-3 py-1.5 rounded-xl bg-emerald-600 text-white text-xs">Download CSV (states)</button>
+              </div>
+              <div className="flex flex-wrap items-center gap-3 text-sm">
+                <span className="text-slate-600">Print</span>
+                <select className="bg-slate-50 rounded px-2 py-1" value={paperSize} onChange={(e) => setPaperSize(e.target.value)}>
+                  <option value="A4">A4</option>
+                  <option value="A3">A3</option>
+                </select>
+                <select className="bg-slate-50 rounded px-2 py-1" value={orientation} onChange={(e) => setOrientation(e.target.value)}>
+                  <option value="landscape">Landscape</option>
+                  <option value="portrait">Portrait</option>
+                </select>
+                <button onClick={openPrintView} className="px-3 py-1.5 rounded-xl bg-teal-600 text-white text-xs">Open Print View</button>
+              </div>
+              <div className="flex items-center gap-2 text-sm">
+                <button onClick={runSelfTests} className="px-3 py-1.5 rounded-xl bg-amber-600 text-white text-xs">Run quick self‑tests</button>
+              </div>
+              {Array.isArray(testResults) && (
+                <div className="rounded-xl border border-slate-200 p-3">
+                  <div className="text-sm font-medium mb-2">Self‑test results</div>
+                  <table className="w-full text-sm">
+                    <thead>
+                      <tr className="text-left text-slate-500">
+                        <th className="py-1">Test</th>
+                        <th className="py-1">Pass</th>
+                        <th className="py-1">Details</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {testResults.map((r, i) => (
+                        <tr key={i} className="border-t border-slate-100">
+                          <td className="py-1 pr-2">{r.name}</td>
+                          <td className="py-1 pr-2">{r.pass ? "✅" : "❌"}</td>
+                          <td className="py-1 pr-2 text-slate-600 break-all">{r.details}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+
+            <div className="text-xs text-slate-500 leading-relaxed pt-1">
+              <p className="mb-1">
+                Formulas: Buck saturation pressure, Magnus dew‑point, Stull wet‑bulb (approx), optional wet‑bulb solver using enthalpy equality. Enthalpy and specific volume from standard moist‑air relations. Suitable for teaching/design; verify against ASHRAE for critical work.
+              </p>
+              <p>Pro tip: Adjust the temperature range for a taller chart—the humidity‑ratio axis rescales to the saturation value at the selected maximum temperature.</p>
+            </div>
+          </div>
+        </section>
+
+        <footer className="mt-8 text-xs text-slate-500">
+          Built with React + SVG. Drop into a Vite or Next.js app and host on GitHub Pages/Netlify/Vercel.
+        </footer>
+      </div>
+    </div>
+  );
+}
